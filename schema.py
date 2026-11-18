@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from typing import Annotated, Literal
 
 # share common fields & reject fields API doesn't expect
@@ -104,3 +104,32 @@ class ChatSource(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
     sources: list[ChatSource] = Field(default_factory=list)
+
+# ---- user accounts / authentication ----
+# validate signup request (extra fields like confirm_password are ignored)
+class UserCreate(BaseModel):
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=20)]
+    # emails are lowercased so "A@x.com" and "a@x.com" are the same account
+    email: Annotated[str, StringConstraints(
+        strip_whitespace=True, to_lower=True, max_length=254,
+        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+    )]
+    password: Annotated[str, StringConstraints(min_length=6, max_length=72)]
+
+    # bcrypt only uses the first 72 BYTES (emoji/accents take more than 1 byte each)
+    @field_validator("password")
+    @classmethod
+    def password_fits_bcrypt(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password is too long (72 bytes max).")
+        return value
+
+# user info that is safe to send back (never includes the password hash)
+class UserPublic(BaseModel):
+    username: str
+    email: str
+
+# login response in the OAuth2 bearer format
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "Bearer"

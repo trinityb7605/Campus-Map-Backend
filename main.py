@@ -1,14 +1,19 @@
 import logging
+from datetime import datetime, timezone
 from typing import Annotated
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordRequestForm
 from fastapi.responses import JSONResponse
 from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from mainmongo import DatabaseConfigurationError, get_database
-from schema import Building, BuildingCreate, BuildingDetails, CampusUnit, ParkingLot, ParkingLotCreate, ChatRequest, ChatResponse
+from schema import Building, BuildingCreate, BuildingDetails, CampusUnit, ParkingLot, ParkingLotCreate, ChatRequest, ChatResponse, Token, UserCreate, UserPublic
 from rag_service import ChatUnavailableError, answer_question
+from mainmongo import CASE_INSENSITIVE, DatabaseConfigurationError, get_database
+from auth import AuthConfigurationError, CurrentUser, UsersCollection, create_access_token, get_current_user, hash_password, verify_password
+
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +36,17 @@ async def database_configuration_error(
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"detail": str(exc)},
+    )
+
+# return service error when SECRET_KEY is missing
+@app.exception_handler(AuthConfigurationError)
+async def auth_configuration_error(
+    _request: Request, exc: AuthConfigurationError
+) -> JSONResponse:
+    logger.error("Auth is not configured: %s", exc)
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": "Authentication is temporarily unavailable."},
     )
 
 # log database failures & return safe error to caller
@@ -108,6 +124,60 @@ def to_units(documents) -> list[dict]:
         to_unit(document)
         for document in sorted(documents, key=lambda d: d["name"].casefold())
     ]
+
+# create account: validate, make sure email/username are free, hash password, save
+@app.post("/signup", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
+def signup(user: UserCreate, users: UsersCollection) -> dict:
+    # one query checks both fields (case-insensitive)
+    existing = users.find_one(
+        {"$or": [{"email": user.email}, {"username": user.username}]},
+        collation=CASE_INSENSITIVE,
+    )
+    if existing is not None:
+        detail = (
+            "An account with that email already exists."
+            if existing["email"] == user.email
+            else "That username is already taken."
+        )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+    document = {
+        "username": user.username,
+        "email": user.email,
+        "hashed_password": hash_password(user.password),
+        "created_at": datetime.now(timezone.utc),
+    }
+    try:
+        users.insert_one(document)
+    except DuplicateKeyError:
+        # someone else signed up with the same email/username a split second ago
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="That email or username is already taken.",
+        )
+    return document
+
+# log in: Swagger/OAuth2 form sends the EMAIL in the field called "username"
+@app.post("/login", response_model=Token)
+def login(
+    form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    users: UsersCollection,
+) -> dict:
+    email = form_data.username.strip().lower()
+    user = users.find_one({"email": email})
+    # same message for "no such user" & "wrong password" so attackers can't tell which
+    if user is None or not verify_password(form_data.password, user["hashed_password"]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return {"access_token": create_access_token(user["email"]), "token_type": "bearer"}
+
+# return the logged-in user's info (the app can call this on startup to check the token)
+@app.get("/me", response_model=UserPublic)
+def me(current_user: CurrentUser) -> dict:
+    return current_user
 
 # return all buildings from MongoDB
 @app.get("/buildings", response_model=list[Building])

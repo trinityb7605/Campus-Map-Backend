@@ -2,6 +2,10 @@ import os
 from functools import lru_cache
 from pymongo import MongoClient
 from pymongo.database import Database
+from pymongo.collation import Collation
+
+# compare text ignoring capitalization (so "Tim" and "tim" are the same username)
+CASE_INSENSITIVE = Collation(locale="en", strength=2)
 
 # show clear error when database connection settings missing
 class DatabaseConfigurationError(RuntimeError):
@@ -19,6 +23,10 @@ def _connect(uri: str, database_name: str) -> Database:
     database["parkinglots"].create_index("lotId", unique=True)
     database["university_services"].create_index("buildingId")
     database["departments"].create_index("buildingId")
+
+    # one account per email & per username (this also prevents sign-up race conditions)
+    database["users"].create_index("email", unique = True)
+    database["users"].create_index("username", unique = True)
 
     # let chat assistant search fields, ranking names above descriptions (MongoDB allows 1 text index per collection)
     database["buildings"].create_index(

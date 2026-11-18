@@ -6,3 +6,7 @@ python-dotenv==1.2.4
 uvicorn[standard]==0.54.0
 openai
 tzdata
+bcrypt==5.0.0
+cryptography==50.0.2
+python-jose==3.5.0
+python-multipart==0.0.33
