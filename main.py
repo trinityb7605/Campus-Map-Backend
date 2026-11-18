@@ -163,8 +163,8 @@ def login(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
     users: UsersCollection,
 ) -> dict:
-    email = form_data.username.strip().lower()
-    user = users.find_one({"email": email})
+    identifier = form_data.username.strip()
+    user = users.find_one({"$or": [{"email": identifier.lower()}, {"username": identifier}]}, collation=CASE_INSENSITIVE)
     # same message for "no such user" & "wrong password" so attackers can't tell which
     if user is None or not verify_password(form_data.password, user["hashed_password"]):
         raise HTTPException(
@@ -175,7 +175,7 @@ def login(
     return {"access_token": create_access_token(user["email"]), "token_type": "bearer"}
 
 # return the logged-in user's info (the app can call this on startup to check the token)
-@app.get("/me", response_model=UserPublic)
+@app.get("/protected", response_model=UserPublic)
 def me(current_user: CurrentUser) -> dict:
     return current_user
 
