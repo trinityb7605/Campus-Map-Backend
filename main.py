@@ -1,6 +1,6 @@
 import logging
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
@@ -9,7 +9,7 @@ from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from mainmongo import DatabaseConfigurationError, get_database
-from schema import Building, BuildingCreate, BuildingDetails, CampusUnit, ParkingLot, ParkingLotCreate, ChatRequest, ChatResponse, Token, UserCreate, UserPublic
+from schema import Building, BuildingCreate, BuildingDetails, CampusUnit, ParkingLot, ParkingLotCreate, ChatRequest, ChatResponse, Token, UserCreate, UserPublic, FavoritePlace, FavoriteRef
 from rag_service import ChatUnavailableError, answer_question
 from mainmongo import CASE_INSENSITIVE, DatabaseConfigurationError, get_database
 from auth import AuthConfigurationError, CurrentUser, UsersCollection, create_access_token, get_current_user, hash_password, verify_password
@@ -332,3 +332,67 @@ async def duplicate_key_error(
         status_code=status.HTTP_409_CONFLICT,
         content={"detail": "A record with that ID already exists."},
     )
+
+# fetch favorites collection
+def get_favorites_collection(
+    database: Annotated[Database, Depends(get_database)],
+) -> Collection:
+    return database["favorites"]
+FavoritesCollection = Annotated[Collection, Depends(get_favorites_collection)]
+
+# list current user's favorites (new->old) with location details
+@app.get("/favorites", response_model=list[FavoritePlace])
+def get_favorites(
+    current_user: CurrentUser,
+    favorites: FavoritesCollection,
+    buildings: BuildingsCollection,
+    parking: ParkingCollection,
+) -> list[dict]:
+    docs = list(favorites.find({"user_id": current_user["_id"]}).sort("created_at", -1))
+    building_ids = [d["place_id"] for d in docs if d["kind"] == "building"]
+    lot_ids = [d["place_id"] for d in docs if d["kind"] == "parking"]
+    building_by_id = {b["buildingId"]: b for b in buildings.find({"buildingId": {"$in": building_ids}})}
+    lot_by_id = {p["lotId"]: p for p in parking.find({"lotId": {"$in": lot_ids}})}
+
+    result = []
+    for d in docs:
+        source = (building_by_id if d["kind"] == "building" else lot_by_id).get(d["place_id"])
+        if source is None:
+            continue    # place was deleted from campus data/else
+        result.append({"kind": d["kind"], "id": d["place_id"], "name": source["name"], "category": source["category"], "coordinates": source["coordinates"]})
+    return result
+
+# add location to favorites (save)
+@app.put("/favorites/{kind}/{place_id}", response_model=FavoriteRef)
+def add_favorite(
+    kind: Literal["building", "parking"],
+    place_id: int,
+    current_user: CurrentUser,
+    favorites: FavoritesCollection,
+    buildings: BuildingsCollection,
+    parking: ParkingCollection,
+) -> dict:
+    exists = (
+        buildings.find_one({"buildingId": place_id}, {"_id": 1})
+        if kind == "building"
+        else parking.find_one({"lotId": place_id}, {"_id": 1})
+    )
+    if exists is None:
+        raise HTTPException(status_code=404, detail="Place not found")
+    favorites.update_one(
+        {"user_id": current_user["_id"], "kind": kind, "place_id": place_id},
+        {"$setOnInsert": {"created_at": datetime.now(timezone.utc)}},
+        upsert=True    # doesn't trigger DuplicateKeyError
+    )
+    return {"kind": kind, "id": place_id}
+
+# remove favorited location (delete)
+@app.delete("/favorites/{kind}/{place_id}", response_model=FavoriteRef)
+def remove_favorite(
+    kind: Literal["building", "parking"],
+    place_id: int,
+    current_user: CurrentUser,
+    favorites: FavoritesCollection,
+) -> dict:
+    favorites.delete_one({"user_id": current_user["_id"], "kind": kind, "place_id": place_id})
+    return {"kind": kind, "id": place_id}

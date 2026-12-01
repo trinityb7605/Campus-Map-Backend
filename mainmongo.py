@@ -27,7 +27,7 @@ def _connect(uri: str, database_name: str) -> Database:
     # one account per email & per username (this also prevents sign-up race conditions)
     database["users"].create_index("email", unique = True)
     database["users"].create_index("username", unique = True)
-
+    
     # let chat assistant search fields, ranking names above descriptions (MongoDB allows 1 text index per collection)
     database["buildings"].create_index(
         [("name", "text"), ("category", "text"), ("demo_description", "text")],
@@ -48,6 +48,10 @@ def _connect(uri: str, database_name: str) -> Database:
         [("name", "text"), ("category", "text")],
         weights={"name": 10, "category": 3},
         name="parkinglots_text",
+    )
+    # 1 row per user & place, user_id -> shortcut for prompt "list my favorites"
+    database["favorites"].create_index(
+        [("user_id", 1), ("kind", 1), ("place_id", 1)], unique = True, name = "favorites_unique"
     )
     return database
 

@@ -133,3 +133,16 @@ class UserPublic(BaseModel):
 class Token(BaseModel):
     access_token: str
     token_type: str = "Bearer"
+
+# saved locations, joins building/parking details for Favorites screen
+class FavoritePlace(BaseModel):
+    kind: Literal["building", "parking"]
+    id: int     # buildingId or lotId
+    name: str
+    category: str
+    coordinates: tuple[float, float]
+
+# response for add/remove favorite
+class FavoriteRef(BaseModel):
+    kind: Literal["building", "parking"]
+    id: int
