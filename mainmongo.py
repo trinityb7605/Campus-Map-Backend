@@ -55,6 +55,15 @@ def _connect(uri: str, database_name: str) -> Database:
     database["class_schedules"].create_index(
         [("user_id", 1), ("day", 1), ("start_time", 1)]
     )
+    database["schedules"].create_index(
+        [("user_id", 1), ("name_key", 1)],
+        unique=True,
+        name="schedule_name_per_user_unique",
+    )
+    database["schedules"].create_index([("user_id", 1), ("created_at", 1)])
+    database["class_schedules"].create_index(
+        [("schedule_id", 1), ("day", 1), ("start_time", 1)]
+    )
     return database
 
 # check connection settings & return configured database

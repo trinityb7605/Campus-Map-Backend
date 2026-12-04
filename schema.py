@@ -162,8 +162,14 @@ class FavoriteRef(BaseModel):
     id: int
 
 # parameters for class schedules
-Weekday = Literal["Monday", "Tuesday", "Wednesday", "Thrusday", "Friday", "Saturday", "Sunday"]
+Weekday = Literal["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 TimeOfDay = Annotated[str, StringConstraints(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")]
+
+# schedule folder name used when creating or renaming a schedule
+class ScheduleNameInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)]
 
 # fields add & edit Class form sends
 class ScheduleClassInput(BaseModel):
@@ -190,7 +196,24 @@ class ScheduleClass(BaseModel):
     day: Weekday
     start_time: str
     end_time: str
-    buildingId: str
+    buildingId: int
     buildingName: str | None = None
     room: str
     notes: str = ""
+
+# schedule folder shown in the schedules list
+class ScheduleSummary(BaseModel):
+    id: str
+    name: str
+    isCurrent: bool
+    classCount: int
+
+# schedule folder and its class entries
+class ScheduleDetails(ScheduleSummary):
+    classes: list[ScheduleClass]
+
+class ScheduleRef(BaseModel):
+    id: str
+
+class ScheduleClassRef(BaseModel):
+    id: str

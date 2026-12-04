@@ -10,7 +10,7 @@ from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from mainmongo import DatabaseConfigurationError, get_database, CASE_INSENSITIVE, DatabaseConfigurationError, get_database
-from schema import Building, BuildingCreate, BuildingDetails, CampusUnit, ParkingLot, ParkingLotCreate, ChatRequest, ChatResponse, Token, UserCreate, UserPublic, UserProfileUpdate, ProfileSummary, FavoritePlace, FavoriteRef, ScheduleClass, ScheduleClassInput
+from schema import Building, BuildingCreate, BuildingDetails, CampusUnit, ParkingLot, ParkingLotCreate, ChatRequest, ChatResponse, Token, UserCreate, UserPublic, UserProfileUpdate, ProfileSummary, FavoritePlace, FavoriteRef, ScheduleClass, ScheduleClassInput, ScheduleNameInput, ScheduleSummary, ScheduleDetails, ScheduleRef, ScheduleClassRef
 from rag_service import ChatUnavailableError, answer_question
 from auth import AuthConfigurationError, CurrentUser, UsersCollection, create_access_token, get_current_user, hash_password, verify_password
 from bson import ObjectId
@@ -188,10 +188,14 @@ def get_profile(
     database: Annotated[Database, Depends(get_database)],
 ) -> dict:
     user_id = current_user["_id"]
+    schedules = database["schedules"]
+    classes = database["class_schedules"]
+    users = database["users"]
+    migrate_legacy_classes(current_user, schedules, classes, users)
     return {
         "username": current_user["username"],
         "email": current_user["email"],
-        "schedulesCount": database["class_schedules"].count_documents({"user_id": user_id}),
+        "schedulesCount": schedules.count_documents({"user_id": user_id}),
         "favoritesCount": database["favorites"].count_documents({"user_id": user_id}),
     }
 
@@ -449,107 +453,604 @@ def remove_favorite(
     return {"kind": kind, "id": place_id}
 
 
-# --- Class Schedules ---
-WEEKDAY_ORDER = {d: i for i, d in enumerate (
-    ["Monday", "Tuesday", "Wednesday", "Thrusday", "Friday", "Saturday", "Sunday"]
-)}
+# --- Named Class Schedules ---
+WEEKDAY_ORDER = {
+    day: index
+    for index, day in enumerate(
+        ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    )
+}
+
 
 def get_schedule_collection(
     database: Annotated[Database, Depends(get_database)],
 ) -> Collection:
     return database["class_schedules"]
 
+
+def get_schedule_folders_collection(
+    database: Annotated[Database, Depends(get_database)],
+) -> Collection:
+    return database["schedules"]
+
+# let FastAPI inject right collection into each route
+ScheduleFoldersCollection = Annotated[Collection, Depends(get_schedule_folders_collection)]
 ScheduleCollection = Annotated[Collection, Depends(get_schedule_collection)]
 
-# if invalid ID in URL is not found, no server error
+def parse_schedule_id(schedule_id: str) -> ObjectId:
+    try:
+        return ObjectId(schedule_id)
+    except InvalidId:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+
+
 def parse_class_id(class_id: str) -> ObjectId:
     try:
         return ObjectId(class_id)
     except InvalidId:
         raise HTTPException(status_code=404, detail="Class not found")
 
-# stored class for API
-def to_schedule_class(document:dict, building_names: dict[int, str]) -> dict:
+
+def migrate_legacy_classes(
+    current_user: dict,
+    schedules: Collection,
+    classes: Collection,
+    users: Collection,
+) -> None:
+    user_id = current_user["_id"]
+    legacy_filter = {"user_id": user_id, "schedule_id": {"$exists": False}}
+    if classes.find_one(legacy_filter, {"_id": 1}) is None:
+        return
+
+    name_key = "my schedule"
+    folder = schedules.find_one({"user_id": user_id, "name_key": name_key})
+    if folder is None:
+        document = {
+            "user_id": user_id,
+            "name": "My Schedule",
+            "name_key": name_key,
+            "created_at": datetime.now(timezone.utc),
+        }
+        try:
+            result = schedules.insert_one(document)
+            schedule_id = result.inserted_id
+        except DuplicateKeyError:
+            folder = schedules.find_one({"user_id": user_id, "name_key": name_key})
+            if folder is None:
+                raise
+            schedule_id = folder["_id"]
+    else:
+        schedule_id = folder["_id"]
+
+    users.update_one(
+        {
+            "_id": user_id,
+            "$or": [
+                {"current_schedule_id": {"$exists": False}},
+                {"current_schedule_id": None},
+            ],
+        },
+        {"$set": {"current_schedule_id": schedule_id}},
+    )
+    classes.update_many(legacy_filter, {"$set": {"schedule_id": schedule_id}})
+
+
+def current_schedule_id(current_user: dict, users: Collection) -> ObjectId | None:
+    user = users.find_one({"_id": current_user["_id"]}, {"current_schedule_id": 1})
+    selected_id = user.get("current_schedule_id") if user else None
+    if selected_id is None:
+        return None
+    current_user["current_schedule_id"] = selected_id
+    return selected_id
+
+
+def find_current_schedule(
+    current_user: dict,
+    schedules: Collection,
+    users: Collection,
+) -> dict | None:
+    selected_id = current_schedule_id(current_user, users)
+    if selected_id is None:
+        return None
+
+    folder = schedules.find_one(
+        {"_id": selected_id, "user_id": current_user["_id"]}
+    )
+    if folder is None:
+        users.update_one(
+            {"_id": current_user["_id"], "current_schedule_id": selected_id},
+            {"$unset": {"current_schedule_id": ""}},
+        )
+        current_user.pop("current_schedule_id", None)
+    return folder
+
+
+def find_owned_schedule(
+    schedule_id: str,
+    current_user: dict,
+    schedules: Collection,
+) -> dict:
+    folder = schedules.find_one(
+        {
+            "_id": parse_schedule_id(schedule_id),
+            "user_id": current_user["_id"],
+        }
+    )
+    if folder is None:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    return folder
+
+def canonical_schedule_day(day: str) -> str:
+    return "Thursday" if day == "Thrusday" else day
+
+def to_schedule_class(document: dict, building_names: dict[int, str]) -> dict:
     return {
         "id": str(document["_id"]),
         "title": document["title"],
-        "day": document["day"],
+        "day": canonical_schedule_day(document["day"]),
         "start_time": document["start_time"],
         "end_time": document["end_time"],
         "buildingId": document["buildingId"],
         "buildingName": building_names.get(document["buildingId"]),
         "room": document["room"],
-        "notes": document.get("notes", ""),       
+        "notes": document.get("notes", ""),
     }
 
 def building_name_map(buildings: Collection, ids: set[int]) -> dict[int, str]:
-    found = buildings.find({"buildingId": {"$in": list(ids)}}, {"buildId": 1, "name": 1})
-    return {b["buildingId"]: b["name"] for b in found}
+    found = buildings.find(
+        {"buildingId": {"$in": list(ids)}},
+        {"_id": 0, "buildingId": 1, "name": 1},
+    )
+    return {building["buildingId"]: building["name"] for building in found}
 
-# ensure chosen building exists
-def require_building(buildings: Collection, building_id: int ) -> None:
+
+def require_building(buildings: Collection, building_id: int) -> None:
     if buildings.find_one({"buildingId": building_id}, {"_id": 1}) is None:
         raise HTTPException(status_code=422, detail="Building does not exist.")
 
-# weekly schedule: M->S, eariest class first
-@app.get("/schedule", response_model=list[ScheduleClass])
-def get_schedule(
-    current_user: CurrentUser,
-    schedule: ScheduleCollection,
-    buildings: BuildingsCollection,
-) -> list[dict]:
-    documents= list(schedule.find({"user_id": current_user["_id"]}))
-    documents.sort(key=lambda d: (WEEKDAY_ORDER[d["day"]], d["start_time"]))
-    names = building_name_map(buildings, {d["buildingId"] for d in documents})
-    return [to_schedule_class(d, names) for d in documents]
 
-# add a class
-@app.post("/schedule", response_model=ScheduleClass, status_code=status.HTTP_201_CREATED)
-def add_class(
+def schedule_classes(
+    folder: dict,
+    current_user: dict,
+    classes: Collection,
+    buildings: Collection,
+) -> list[dict]:
+    documents = list(
+        classes.find(
+            {"user_id": current_user["_id"], "schedule_id": folder["_id"]}
+        )
+    )
+    documents.sort(
+        key=lambda document: (
+            WEEKDAY_ORDER[canonical_schedule_day(document["day"])],
+            document["start_time"],
+        )
+    )
+    names = building_name_map(
+        buildings, {document["buildingId"] for document in documents}
+    )
+    return [to_schedule_class(document, names) for document in documents]
+
+
+def to_schedule_summary(
+    folder: dict,
+    selected_id: ObjectId | None,
+    class_count: int,
+) -> dict:
+    return {
+        "id": str(folder["_id"]),
+        "name": folder["name"],
+        "isCurrent": folder["_id"] == selected_id,
+        "classCount": class_count,
+    }
+
+
+def to_schedule_details(
+    folder: dict,
+    current_user: dict,
+    selected_id: ObjectId | None,
+    classes: Collection,
+    buildings: Collection,
+) -> dict:
+    class_list = schedule_classes(folder, current_user, classes, buildings)
+    return {
+        **to_schedule_summary(folder, selected_id, len(class_list)),
+        "classes": class_list,
+    }
+
+
+def create_class(
     body: ScheduleClassInput,
-    current_user: CurrentUser,
-    schedule: ScheduleCollection,
-    buildings: BuildingsCollection,
+    folder: dict,
+    current_user: dict,
+    classes: Collection,
+    buildings: Collection,
 ) -> dict:
     require_building(buildings, body.buildingId)
     document = {
         **body.model_dump(),
         "user_id": current_user["_id"],
+        "schedule_id": folder["_id"],
         "created_at": datetime.now(timezone.utc),
     }
-    schedule.insert_one(document)
-    return to_schedule_class(document, building_name_map(buildings, {body.buildingId}))
+    classes.insert_one(document)
+    names = building_name_map(buildings, {body.buildingId})
+    return to_schedule_class(document, names)
 
-# edit a class
-@app.put("/schedule/{class_id}", response_model=ScheduleClass)
-def edit_class(
+
+def update_class(
     class_id: str,
     body: ScheduleClassInput,
-    current_user: CurrentUser,
-    schedule: ScheduleCollection,
-    buildings: BuildingsCollection,
+    folder: dict,
+    current_user: dict,
+    classes: Collection,
+    buildings: Collection,
 ) -> dict:
     require_building(buildings, body.buildingId)
-    # filter user_id to only edit own classes
-    updated = schedule.find_one_and_update(
-        {"_id": parse_class_id(class_id), "user_id": current_user["_id"]},
+    updated = classes.find_one_and_update(
+        {
+            "_id": parse_class_id(class_id),
+            "user_id": current_user["_id"],
+            "schedule_id": folder["_id"],
+        },
         {"$set": body.model_dump()},
         return_document=ReturnDocument.AFTER,
     )
     if updated is None:
         raise HTTPException(status_code=404, detail="Class not found")
-    return to_schedule_class(updated, building_name_map(buildings, {body.buildingId}))
+    names = building_name_map(buildings, {body.buildingId})
+    return to_schedule_class(updated, names)
 
-# delete a class
-@app.delete("/schedule/{class_id}")
-def delete_class(
+
+def remove_class(
     class_id: str,
-    current_user: CurrentUser,
-    schedule: ScheduleCollection,
+    folder: dict,
+    current_user: dict,
+    classes: Collection,
 ) -> dict:
-    result = schedule.delete_one(
-        {"_id": parse_class_id(class_id), "user_id": current_user["_id"]}
+    result = classes.delete_one(
+        {
+            "_id": parse_class_id(class_id),
+            "user_id": current_user["_id"],
+            "schedule_id": folder["_id"],
+        }
     )
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Class not found")
     return {"id": class_id}
+
+
+def schedule_created_at(folder: dict) -> datetime:
+    created_at = folder.get("created_at")
+    if created_at is None:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if created_at.tzinfo is None:
+        return created_at.replace(tzinfo=timezone.utc)
+    return created_at
+
+
+@app.get("/schedules", response_model=list[ScheduleSummary])
+def list_schedules(
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    users: UsersCollection,
+) -> list[dict]:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    selected_id = current_schedule_id(current_user, users)
+    folders = list(schedules.find({"user_id": current_user["_id"]}))
+    folders.sort(key=schedule_created_at)
+    return [
+        to_schedule_summary(
+            folder,
+            selected_id,
+            classes.count_documents(
+                {"user_id": current_user["_id"], "schedule_id": folder["_id"]}
+            ),
+        )
+        for folder in folders
+    ]
+
+
+@app.get("/schedules/current", response_model=ScheduleDetails | None)
+def get_current_schedule(
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    buildings: BuildingsCollection,
+    users: UsersCollection,
+) -> dict | None:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_current_schedule(current_user, schedules, users)
+    if folder is None:
+        return None
+    selected_id = folder["_id"]
+    return to_schedule_details(
+        folder, current_user, selected_id, classes, buildings
+    )
+
+
+@app.get("/schedules/{schedule_id}", response_model=ScheduleDetails)
+def get_schedule_by_id(
+    schedule_id: str,
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    buildings: BuildingsCollection,
+    users: UsersCollection,
+) -> dict:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_owned_schedule(schedule_id, current_user, schedules)
+    selected_id = current_schedule_id(current_user, users)
+    return to_schedule_details(
+        folder, current_user, selected_id, classes, buildings
+    )
+
+
+@app.post(
+    "/schedules",
+    response_model=ScheduleSummary,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_schedule(
+    body: ScheduleNameInput,
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    users: UsersCollection,
+) -> dict:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    name_key = body.name.casefold()
+    if schedules.find_one(
+        {"user_id": current_user["_id"], "name_key": name_key},
+        {"_id": 1},
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A schedule with that name already exists.",
+        )
+
+    document = {
+        "user_id": current_user["_id"],
+        "name": body.name,
+        "name_key": name_key,
+        "created_at": datetime.now(timezone.utc),
+    }
+    try:
+        result = schedules.insert_one(document)
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A schedule with that name already exists.",
+        )
+    document["_id"] = result.inserted_id
+
+    if current_schedule_id(current_user, users) is None:
+        users.update_one(
+            {
+                "_id": current_user["_id"],
+                "$or": [
+                    {"current_schedule_id": {"$exists": False}},
+                    {"current_schedule_id": None},
+                ],
+            },
+            {"$set": {"current_schedule_id": document["_id"]}},
+        )
+    selected_id = current_schedule_id(current_user, users)
+    return to_schedule_summary(document, selected_id, 0)
+
+
+@app.patch("/schedules/{schedule_id}", response_model=ScheduleSummary)
+def rename_schedule(
+    schedule_id: str,
+    body: ScheduleNameInput,
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    users: UsersCollection,
+) -> dict:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_owned_schedule(schedule_id, current_user, schedules)
+    name_key = body.name.casefold()
+    existing = schedules.find_one(
+        {
+            "user_id": current_user["_id"],
+            "name_key": name_key,
+            "_id": {"$ne": folder["_id"]},
+        },
+        {"_id": 1},
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A schedule with that name already exists.",
+        )
+    try:
+        schedules.update_one(
+            {"_id": folder["_id"], "user_id": current_user["_id"]},
+            {"$set": {"name": body.name, "name_key": name_key}},
+        )
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A schedule with that name already exists.",
+        )
+
+    folder["name"] = body.name
+    selected_id = current_schedule_id(current_user, users)
+    class_count = classes.count_documents(
+        {"user_id": current_user["_id"], "schedule_id": folder["_id"]}
+    )
+    return to_schedule_summary(folder, selected_id, class_count)
+
+
+@app.delete("/schedules/{schedule_id}", response_model=ScheduleRef)
+def delete_schedule(
+    schedule_id: str,
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    users: UsersCollection,
+) -> dict:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_owned_schedule(schedule_id, current_user, schedules)
+    classes.delete_many(
+        {"user_id": current_user["_id"], "schedule_id": folder["_id"]}
+    )
+    result = schedules.delete_one(
+        {"_id": folder["_id"], "user_id": current_user["_id"]}
+    )
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    users.update_one(
+        {"_id": current_user["_id"], "current_schedule_id": folder["_id"]},
+        {"$unset": {"current_schedule_id": ""}},
+    )
+    return {"id": schedule_id}
+
+
+@app.put("/schedules/{schedule_id}/current", response_model=ScheduleSummary)
+def set_current_schedule(
+    schedule_id: str,
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    users: UsersCollection,
+) -> dict:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_owned_schedule(schedule_id, current_user, schedules)
+    users.update_one(
+        {"_id": current_user["_id"]},
+        {"$set": {"current_schedule_id": folder["_id"]}},
+    )
+    class_count = classes.count_documents(
+        {"user_id": current_user["_id"], "schedule_id": folder["_id"]}
+    )
+    return to_schedule_summary(folder, folder["_id"], class_count)
+
+
+@app.get("/schedule", response_model=list[ScheduleClass])
+def get_schedule(
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    buildings: BuildingsCollection,
+    users: UsersCollection,
+) -> list[dict]:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_current_schedule(current_user, schedules, users)
+    if folder is None:
+        return []
+    return schedule_classes(folder, current_user, classes, buildings)
+
+
+@app.post("/schedule", response_model=ScheduleClass, status_code=status.HTTP_201_CREATED)
+def add_class(
+    body: ScheduleClassInput,
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    buildings: BuildingsCollection,
+    users: UsersCollection,
+) -> dict:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_current_schedule(current_user, schedules, users)
+    if folder is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Select a current schedule before adding classes.",
+        )
+    return create_class(body, folder, current_user, classes, buildings)
+
+
+@app.post(
+    "/schedules/{schedule_id}/classes",
+    response_model=ScheduleClass,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_class_to_schedule(
+    schedule_id: str,
+    body: ScheduleClassInput,
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    buildings: BuildingsCollection,
+    users: UsersCollection,
+) -> dict:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_owned_schedule(schedule_id, current_user, schedules)
+    return create_class(body, folder, current_user, classes, buildings)
+
+
+@app.put("/schedule/{class_id}", response_model=ScheduleClass)
+def edit_class(
+    class_id: str,
+    body: ScheduleClassInput,
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    buildings: BuildingsCollection,
+    users: UsersCollection,
+) -> dict:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_current_schedule(current_user, schedules, users)
+    if folder is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Select a current schedule before editing classes.",
+        )
+    return update_class(class_id, body, folder, current_user, classes, buildings)
+
+
+@app.put(
+    "/schedules/{schedule_id}/classes/{class_id}",
+    response_model=ScheduleClass,
+)
+def edit_class_in_schedule(
+    schedule_id: str,
+    class_id: str,
+    body: ScheduleClassInput,
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    buildings: BuildingsCollection,
+    users: UsersCollection,
+) -> dict:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_owned_schedule(schedule_id, current_user, schedules)
+    return update_class(class_id, body, folder, current_user, classes, buildings)
+
+
+@app.delete("/schedule/{class_id}", response_model=ScheduleClassRef)
+def delete_class(
+    class_id: str,
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    users: UsersCollection,
+) -> dict:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_current_schedule(current_user, schedules, users)
+    if folder is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Select a current schedule before deleting classes.",
+        )
+    return remove_class(class_id, folder, current_user, classes)
+
+
+@app.delete(
+    "/schedules/{schedule_id}/classes/{class_id}",
+    response_model=ScheduleClassRef,
+)
+def delete_class_from_schedule(
+    schedule_id: str,
+    class_id: str,
+    current_user: CurrentUser,
+    schedules: ScheduleFoldersCollection,
+    classes: ScheduleCollection,
+    users: UsersCollection,
+) -> dict:
+    migrate_legacy_classes(current_user, schedules, classes, users)
+    folder = find_owned_schedule(schedule_id, current_user, schedules)
+    return remove_class(class_id, folder, current_user, classes)
