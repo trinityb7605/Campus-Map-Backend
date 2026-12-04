@@ -49,9 +49,11 @@ def _connect(uri: str, database_name: str) -> Database:
         weights={"name": 10, "category": 3},
         name="parkinglots_text",
     )
-    # 1 row per user & place, user_id -> shortcut for prompt "list my favorites"
     database["favorites"].create_index(
         [("user_id", 1), ("kind", 1), ("place_id", 1)], unique = True, name = "favorites_unique"
+    )
+    database["class_schedules"].create_index(
+        [("user_id", 1), ("day", 1), ("start_time", 1)]
     )
     return database
 

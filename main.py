@@ -5,14 +5,16 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
 from fastapi.responses import JSONResponse
+from pymongo import ReturnDocument
 from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
-from mainmongo import DatabaseConfigurationError, get_database
-from schema import Building, BuildingCreate, BuildingDetails, CampusUnit, ParkingLot, ParkingLotCreate, ChatRequest, ChatResponse, Token, UserCreate, UserPublic, FavoritePlace, FavoriteRef
+from mainmongo import DatabaseConfigurationError, get_database, CASE_INSENSITIVE, DatabaseConfigurationError, get_database
+from schema import Building, BuildingCreate, BuildingDetails, CampusUnit, ParkingLot, ParkingLotCreate, ChatRequest, ChatResponse, Token, UserCreate, UserPublic, UserProfileUpdate, ProfileSummary, FavoritePlace, FavoriteRef, ScheduleClass, ScheduleClassInput
 from rag_service import ChatUnavailableError, answer_question
-from mainmongo import CASE_INSENSITIVE, DatabaseConfigurationError, get_database
 from auth import AuthConfigurationError, CurrentUser, UsersCollection, create_access_token, get_current_user, hash_password, verify_password
+from bson import ObjectId
+from bson.errors import InvalidId
 
 
 logger = logging.getLogger(__name__)
@@ -179,6 +181,51 @@ def login(
 def me(current_user: CurrentUser) -> dict:
     return current_user
 
+# return the current user's profile details and saved-item counts
+@app.get("/profile", response_model=ProfileSummary)
+def get_profile(
+    current_user: CurrentUser,
+    database: Annotated[Database, Depends(get_database)],
+) -> dict:
+    user_id = current_user["_id"]
+    return {
+        "username": current_user["username"],
+        "email": current_user["email"],
+        "schedulesCount": database["class_schedules"].count_documents({"user_id": user_id}),
+        "favoritesCount": database["favorites"].count_documents({"user_id": user_id}),
+    }
+
+# update the current user's profile username
+@app.patch("/profile", response_model=UserPublic)
+def update_profile(
+    body: UserProfileUpdate,
+    current_user: CurrentUser,
+    users: UsersCollection,
+) -> dict:
+    existing = users.find_one(
+        {"username": body.username, "_id": {"$ne": current_user["_id"]}},
+        {"_id": 1},
+        collation=CASE_INSENSITIVE,
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="That username is already taken.",
+        )
+
+    try:
+        users.update_one(
+            {"_id": current_user["_id"]},
+            {"$set": {"username": body.username}},
+        )
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="That username is already taken.",
+        )
+
+    return {"username": body.username, "email": current_user["email"]}
+
 # return all buildings from MongoDB
 @app.get("/buildings", response_model=list[Building])
 def get_buildings(collection: BuildingsCollection) -> list[dict]:
@@ -309,6 +356,8 @@ def search_buildings(
         if query in building["name"].casefold()
     ]
 
+
+# --- AI Chat ---
 # answer chat question using campus records & RAG service
 @app.post("/chat", response_model=ChatResponse)
 def chat(
@@ -333,6 +382,8 @@ async def duplicate_key_error(
         content={"detail": "A record with that ID already exists."},
     )
 
+
+# --- Favorite Locations ---
 # fetch favorites collection
 def get_favorites_collection(
     database: Annotated[Database, Depends(get_database)],
@@ -396,3 +447,109 @@ def remove_favorite(
 ) -> dict:
     favorites.delete_one({"user_id": current_user["_id"], "kind": kind, "place_id": place_id})
     return {"kind": kind, "id": place_id}
+
+
+# --- Class Schedules ---
+WEEKDAY_ORDER = {d: i for i, d in enumerate (
+    ["Monday", "Tuesday", "Wednesday", "Thrusday", "Friday", "Saturday", "Sunday"]
+)}
+
+def get_schedule_collection(
+    database: Annotated[Database, Depends(get_database)],
+) -> Collection:
+    return database["class_schedules"]
+
+ScheduleCollection = Annotated[Collection, Depends(get_schedule_collection)]
+
+# if invalid ID in URL is not found, no server error
+def parse_class_id(class_id: str) -> ObjectId:
+    try:
+        return ObjectId(class_id)
+    except InvalidId:
+        raise HTTPException(status_code=404, detail="Class not found")
+
+# stored class for API
+def to_schedule_class(document:dict, building_names: dict[int, str]) -> dict:
+    return {
+        "id": str(document["_id"]),
+        "title": document["title"],
+        "day": document["day"],
+        "start_time": document["start_time"],
+        "end_time": document["end_time"],
+        "buildingId": document["buildingId"],
+        "buildingName": building_names.get(document["buildingId"]),
+        "room": document["room"],
+        "notes": document.get("notes", ""),       
+    }
+
+def building_name_map(buildings: Collection, ids: set[int]) -> dict[int, str]:
+    found = buildings.find({"buildingId": {"$in": list(ids)}}, {"buildId": 1, "name": 1})
+    return {b["buildingId"]: b["name"] for b in found}
+
+# ensure chosen building exists
+def require_building(buildings: Collection, building_id: int ) -> None:
+    if buildings.find_one({"buildingId": building_id}, {"_id": 1}) is None:
+        raise HTTPException(status_code=422, detail="Building does not exist.")
+
+# weekly schedule: M->S, eariest class first
+@app.get("/schedule", response_model=list[ScheduleClass])
+def get_schedule(
+    current_user: CurrentUser,
+    schedule: ScheduleCollection,
+    buildings: BuildingsCollection,
+) -> list[dict]:
+    documents= list(schedule.find({"user_id": current_user["_id"]}))
+    documents.sort(key=lambda d: (WEEKDAY_ORDER[d["day"]], d["start_time"]))
+    names = building_name_map(buildings, {d["buildingId"] for d in documents})
+    return [to_schedule_class(d, names) for d in documents]
+
+# add a class
+@app.post("/schedule", response_model=ScheduleClass, status_code=status.HTTP_201_CREATED)
+def add_class(
+    body: ScheduleClassInput,
+    current_user: CurrentUser,
+    schedule: ScheduleCollection,
+    buildings: BuildingsCollection,
+) -> dict:
+    require_building(buildings, body.buildingId)
+    document = {
+        **body.model_dump(),
+        "user_id": current_user["_id"],
+        "created_at": datetime.now(timezone.utc),
+    }
+    schedule.insert_one(document)
+    return to_schedule_class(document, building_name_map(buildings, {body.buildingId}))
+
+# edit a class
+@app.put("/schedule/{class_id}", response_model=ScheduleClass)
+def edit_class(
+    class_id: str,
+    body: ScheduleClassInput,
+    current_user: CurrentUser,
+    schedule: ScheduleCollection,
+    buildings: BuildingsCollection,
+) -> dict:
+    require_building(buildings, body.buildingId)
+    # filter user_id to only edit own classes
+    updated = schedule.find_one_and_update(
+        {"_id": parse_class_id(class_id), "user_id": current_user["_id"]},
+        {"$set": body.model_dump()},
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Class not found")
+    return to_schedule_class(updated, building_name_map(buildings, {body.buildingId}))
+
+# delete a class
+@app.delete("/schedule/{class_id}")
+def delete_class(
+    class_id: str,
+    current_user: CurrentUser,
+    schedule: ScheduleCollection,
+) -> dict:
+    result = schedule.delete_one(
+        {"_id": parse_class_id(class_id), "user_id": current_user["_id"]}
+    )
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Class not found")
+    return {"id": class_id}

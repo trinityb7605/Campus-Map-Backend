@@ -1,5 +1,6 @@
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from typing import Annotated, Literal
+import re
 
 # share common fields & reject fields API doesn't expect
 class _CampusRecord(BaseModel):
@@ -129,6 +130,19 @@ class UserPublic(BaseModel):
     username: str
     email: str
 
+# allow the profile owner to change their public username
+class UserProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: Annotated[str, StringConstraints(
+        strip_whitespace=True, min_length=3, max_length=20
+    )]
+
+# profile details and counts displayed by the profile screen
+class ProfileSummary(UserPublic):
+    schedulesCount: int
+    favoritesCount: int
+
 # login response in the OAuth2 bearer format
 class Token(BaseModel):
     access_token: str
@@ -146,3 +160,37 @@ class FavoritePlace(BaseModel):
 class FavoriteRef(BaseModel):
     kind: Literal["building", "parking"]
     id: int
+
+# parameters for class schedules
+Weekday = Literal["Monday", "Tuesday", "Wednesday", "Thrusday", "Friday", "Saturday", "Sunday"]
+TimeOfDay = Annotated[str, StringConstraints(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")]
+
+# fields add & edit Class form sends
+class ScheduleClassInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]
+    day: Weekday
+    start_time: TimeOfDay
+    end_time: TimeOfDay
+    buildingId: int = Field(gt=0)
+    room: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10)]
+    notes: Annotated[str, StringConstraints(strip_whitespace=True, max_length=75)] = ""
+
+    @model_validator(mode="after")
+    def end_after_start(self):
+        if self.end_time <= self.start_time:
+            raise ValueError("End of time must be after start time.")
+        return self
+
+# saved class returned to app
+class ScheduleClass(BaseModel):
+    id: str
+    title: str
+    day: Weekday
+    start_time: str
+    end_time: str
+    buildingId: str
+    buildingName: str | None = None
+    room: str
+    notes: str = ""
